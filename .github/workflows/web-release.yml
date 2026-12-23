@@ -1,0 +1,19 @@
+name: Frontier web release
+run-name: ${{ github.event.release.tag_name || 'latest' }}
+
+on:
+  release:
+    types: [published, edited]
+  workflow_dispatch:
+
+permissions: {}
+
+# The Pages environment permits main only. A release itself runs on a tag.
+# Signal the default-branch workflow without granting the tag deployment rights.
+jobs:
+  notify:
+    if: github.event_name == 'workflow_dispatch' || (!github.event.release.draft && !github.event.release.prerelease)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Request a check of the latest stable web release
+        run: echo "The Pages workflow will verify the current stable release on main."

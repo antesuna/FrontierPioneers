@@ -1,9 +1,9 @@
 name: Publish Frontier Pioneers web edition
 
 on:
-  push:
-    branches: [main]
-    paths: ['.github/workflows/pages.yml']
+  workflow_run:
+    workflows: ['Frontier web release']
+    types: [completed]
   workflow_dispatch:
 
 permissions: {}
@@ -13,26 +13,83 @@ concurrency:
 
 jobs:
   package:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        (github.event.workflow_run.event == 'release' || github.event.workflow_run.event == 'workflow_dispatch')))
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.site.outputs.version }}
+      index: ${{ steps.site.outputs.index }}
     steps:
-      - name: Download and verify V0.3.4 web release
+      - name: Read the latest stable release from this repository
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
+      - name: Verify the version, asset digest and site contents
+        id: site
+        env:
+          REQUESTED_TAG: ${{ github.event.workflow_run.display_title || 'latest' }}
+        shell: python
         run: |
-          set -euo pipefail
-          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
-            -o site.zip 'https://github.com/antesuna/FrontierPioneers/releases/download/v0.3.4/FrontierPioneers_Web_V0.3.4.zip'
-          echo 'df15217fdd7931a490f0259806b086565093113c160bbf8519fe5c3f19537354  site.zip' | sha256sum -c -
-          unzip -q site.zip -d public
-          test -s public/index.html
-          test -s public/game.js
-          test -s public/game-media.js
-          test -d public/assets
-          test ! -e public/map-editor.js
+          import hashlib, json, os, re, stat, subprocess, zipfile
+          from pathlib import Path
+
+          def require(valid, reason):
+              if not valid:
+                  raise SystemExit(reason)
+
+          release = json.loads(Path("release.json").read_text())
+          tag = release["tag_name"]
+          if os.environ["REQUESTED_TAG"] not in ("latest", tag):
+              print("Ignoring a release other than the latest stable release.")
+              raise SystemExit(0)
+          require(not release["draft"] and not release["prerelease"], "Not a stable release")
+          require(re.fullmatch(r"[vV][0-9]+\.[0-9]+\.[0-9]+", tag), "Unexpected tag")
+          version = "V" + tag[1:]
+          name = f"FrontierPioneers_Web_{version}.zip"
+          assets = [a for a in release["assets"] if a["name"] == name and a["state"] == "uploaded"]
+          require(len(assets) == 1, f"Attach {name} to {tag} and rerun this workflow")
+          expected = assets[0].get("digest") or ""
+          require(re.fullmatch(r"sha256:[0-9a-f]{64}", expected), "Missing GitHub checksum")
+          url = f"https://github.com/{os.environ['GITHUB_REPOSITORY']}/releases/download/{tag}/{name}"
+          subprocess.run(["curl", "-fsSL", "--retry", "3", "--proto", "=https", "-o", "site.zip", url], check=True)
+          with open("site.zip", "rb") as f:
+              require("sha256:" + hashlib.file_digest(f, "sha256").hexdigest() == expected, "Web ZIP digest mismatch")
+
+          with zipfile.ZipFile("site.zip") as z:
+              require(sum(x.file_size for x in z.infolist()) < 1_000_000_000, "Site too large")
+              require(len(z.namelist()) == len(set(z.namelist())), "Duplicate files")
+              for item in z.infolist():
+                  p = Path(item.filename)
+                  require(not p.is_absolute() and not any(x.startswith(".") for x in p.parts)
+                          and "\\" not in item.filename and not stat.S_ISLNK(item.external_attr >> 16)
+                          and p.name not in {"CNAME", "map-editor.js", "editor-game-preview.js"}
+                          and p.suffix.lower() not in {".apk", ".map", ".key", ".p12", ".jks"}, "Unexpected site file")
+              for filename in ("index.html", "game.js", "game-media.js", "settings.js", "redemption.js"):
+                  require(z.getinfo(filename).file_size > 0, f"Missing {filename}")
+              index = z.read("index.html")
+              html = index.decode()
+              require(f"<title>边境开拓者 · 正式版 {version}</title>" in html
+                      and "测试版" not in html and "map-editor" not in html, "Wrong game build")
+              require(any(k.startswith("assets/") for k in z.namelist()), "No game assets")
+              z.extractall("public")
+
+          print("Verified", version, expected)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("version=" + version, file=out)
+              print("index=" + hashlib.sha256(index).hexdigest(), file=out)
       - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        if: steps.site.outputs.version != ''
         with:
           path: public
+
   deploy:
     needs: package
+    if: needs.package.outputs.version != ''
     runs-on: ubuntu-latest
     permissions:
       pages: write
@@ -44,3 +101,19 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - name: Verify the published homepage
+        env:
+          PAGE: ${{ steps.deployment.outputs.page_url }}
+          VERSION: ${{ needs.package.outputs.version }}
+          INDEX: ${{ needs.package.outputs.index }}
+        run: |
+          for attempt in {1..12}; do
+            if curl -fsSL --max-time 15 "${PAGE}?check=${GITHUB_RUN_ID}-$attempt" -o live.html &&
+               echo "$INDEX  live.html" | sha256sum -c -; then
+              echo "Verified $VERSION at $PAGE" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "The published index does not match $VERSION"
+          exit 1
