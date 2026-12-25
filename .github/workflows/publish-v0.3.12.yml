@@ -1,0 +1,166 @@
+name: Publish Frontier Pioneers v0.3.12
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-v0.3.12.yml']
+
+permissions: {}
+concurrency: frontier-release-v0.3.12
+jobs:
+  release:
+    if: github.repository == 'antesuna/FrontierPioneers' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      actions: write
+    env:
+      WEB: FrontierPioneers_Web_V0.3.12.zip
+      APK: FrontierPioneers_V0.3.12_build361_offline.apk
+      WEB_SHA: '0aaabc0c3ed6f786cba52ba4e44fce671716a5f867590053667fe45bc9b5f33a'
+      APK_SHA: 'd9c12d801e89199b361aeb8c7fd34966819102f0753e573ff5e83804df97ec99'
+    steps:
+      - name: Fetch verified v0.3.11 base and signed Android build
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --retry 3 --max-time 300 -o base.zip 'https://github.com/antesuna/FrontierPioneers/releases/download/v0.3.11/FrontierPioneers_Web_V0.3.11.zip'
+          echo '68cc8cf859fc738ea489253c53af6b1cd55b7da1cf24b084bfd908086670829b  base.zip' | sha256sum -c -
+          curl -fsSL --proto '=https' --retry 3 --max-time 360 -o "$APK" 'https://frontier-pioneers-apk.zxx981229.chatgpt.site/download'
+          echo "$APK_SHA  $APK" | sha256sum -c -
+      - name: Assemble official web package from changed public assets
+        shell: python
+        run: |
+          import hashlib, os, subprocess, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          site = 'https://frontier-pioneers-release.zxx981229.chatgpt.site/'
+          updates = {
+              'assets/affinity-stories/intimate/agreria.webp': '09f2348b069215add1b2ab48c32411b846eb621b1b572c03b134df7834e124b8',
+              'assets/affinity-stories/intimate/aitilun.webp': '410db5ced38232fb49e4d68ac51102cb0eeed32ccd1d1a2ed563a81c45399780',
+              'assets/affinity-stories/intimate/antesuna.webp': '89ff135d981b093dba6ef6833085f9eefc4969a7c5f5d81c9a023b6b164f83fd',
+              'assets/affinity-stories/intimate/belose.webp': '35df910e286f32e421a51ed44b42fafc91e09ab3c3f106abfcc008ec44c0c03f',
+              'assets/affinity-stories/intimate/elsa.webp': '6143914f5a3279144187d45b425fcd9082141b46878fa6c4a0352f05009acd9f',
+              'assets/affinity-stories/intimate/feisini.webp': '57204cff6adb1db07f64141991713f3f026eec3b5d1466b8e8bdf6e051d42639',
+              'assets/affinity-stories/intimate/kulian.webp': 'aea29d743de49cb1b1bf6a913671ffccff32b18483b4ba211081f648f126e1be',
+              'assets/affinity-stories/intimate/qianyu.webp': 'cc4c16ba36b5526e4e251d87f46fbe5eae695b01e1f0c2b19cd0261c8bf8e332',
+              'assets/affinity-stories/intimate/shitiya.webp': '85db785e06ee7f5a6dbb85f3566ff0f2075f1bc58d681ff9f8ad2c795f86381c',
+              'assets/affinity-stories/intimate/summerAntesuna.webp': '53306c700ad44b4b1e00ea20ec0303a48d911be4b3a37ecdb298966fbbc72272',
+              'assets/affinity-stories/intimate/summerElsa.webp': '7a5737b7b8368052e1a2f6067952ecdfed061a3543976624d60a413eac4ba1ef',
+              'assets/affinity-stories/intimate/summerMichelle.webp': '8d264f0b712871748d597d2d68ea7316f7960760d9bbfda8f6a40e4995613af6',
+              'assets/affinity-stories/intimate/summerYuna.webp': '80b5742c1c3b5835d51a6a11664f7653901c4631159433ba26a3df483f2b5bf4',
+              'assets/affinity-stories/intimate/vilishil.webp': '74b206579024c90eb7b0f44379fba9bc25c5146bd8c97e1feaeb57c9975a42cb',
+              'assets/affinity-stories/intimate/yuna.webp': '6e6a5f5d91798d137a6df936ff8d69e86289a074f2918960c450c37addde28b5',
+              'assets/forest.webp': '9103a730c5954a7f76510b6874f805c3ec148c819cf39772b9356d2b140f76b1',
+              'assets/fx5/arc0.webp': 'e36ea59aa51f4cddd40f6fac4ac28e2bdfd8934303733ac26e90ed5d1e06f1e1',
+              'assets/fx5/arc1.webp': '102a743ff54706ad9dfd71c8dde96e06bdc0b2aa73a2ec2369bade508c59c1d6',
+              'assets/fx5/arc3.webp': 'fe590a90582ef8911fb960610750a0258ddbc837f6cd5044c3325ed4ef201365',
+              'assets/fx5/arc4.webp': '347fbee622a2df5cbbfcfadbc053392df61262eef266b03bbacfe731f9b21b16',
+              'assets/fx5/arc6.webp': 'aca1b5401d4cadab2570b8b4a0bc71ca6e65d5adf0157fff38231ade727d8f46',
+              'assets/fx5/arc7.webp': '0b20674bf6b11d48da90a8df690bbb105e1d36e2f88796222a5a80f0ae7d3173',
+              'assets/fx5/beach_cone.webp': '7834c154469ce3c791e30197af473317e76f64c02a449849170f5452a1288df1',
+              'assets/fx5/beach_marble.webp': '74291ba34c4726f0fbd61d951b170f0c59193a1bfa8c5e8722207d6fbdf57888',
+              'assets/fx5/beach_ring.webp': '85941966d7a1112e685e9ab7d2bce274b6aa88af0e1d9dfae9f39cf151080c48',
+              'assets/fx5/beach_rush.webp': 'cf0aa7c2a800e2872c1b8ac8e9b6e160cd2184d71b34c1dbc1e6642746ded709',
+              'assets/fx5/blood120.webp': '22345ff98e4b19e86dcdc3d76f8ad9d4381011a43418130c369fdcdac7f18a86',
+              'assets/fx5/blood60.webp': '6d42d546eeae8c46b9dcca7cefe74b1a1ea33320b7315645c33a9a46799d9954',
+              'assets/fx5/ember_gale.webp': '41f9eb46faa8e5435445a1f3a4f3365dbd05113bba4f56654874029fb407c854',
+              'assets/fx5/eye1.webp': '6127510ca9788687d88f894b40a313d5c07deba5d2ad631d6081aa168e868e48',
+              'assets/fx5/eye2.webp': '4abea272c30d1fa966fb5a34911ed03503380ced0af4e7e1832b9f30add1f20d',
+              'assets/fx5/eye3.webp': 'ecece536789dd6c5c57b83c2bcdeb33efeee44fcebb52799876c51b9a9fda54c',
+              'assets/fx5/eye4.webp': 'dbd16fc9f1958f38112dfa9162c63900e0eee9199f14a4340cd0b66e3f45b073',
+              'assets/fx5/eye5.webp': 'e6179e43ef38f5aae9787cdd4ff83c51c807f36a014a74c20b01e53e483b44a7',
+              'assets/fx5/eye8.webp': '90da733a5bc8902b7d9e0c3d2be992c1c3da33b38b86745a229ccd3d86ea487d',
+              'assets/fx5/fire_tide.webp': '6a8d6bc8d73e3461a2a994ded8aab269e19ad54261ec6983141b4f7b96e7d718',
+              'assets/fx5/magma_jet.webp': '76f76f3a3873321f6e5c791cc2733cf77a5b1c6db245f9fb63c10b85cad9841e',
+              'assets/fx5/magma_rift.webp': '4ad482b5812633b7031b668acf0dd04d84bed4457591ef6306630015f5b1fc0f',
+              'assets/fx5/ray0.webp': '2406217b75f96fe4c95c3791707fc64f6e2b8fbb3b3d82e96ad910b3abf81235',
+              'assets/fx5/ray2.webp': '1abf071ebc8b68a7a2c45a8364f33575a7e398be82ec2e963923776b34e716e1',
+              'assets/fx5/ray3.webp': 'ac6d0bef95eed55b423aa94bc66cfb15bf69fde00a5f01b1110e68313f9c6f33',
+              'assets/fx5/ray5.webp': '0faad118f0946a4dadb391cbddf059bf69a87c0a8251dc5b0e52e6c50641baa0',
+              'assets/fx5/ray6.webp': 'bded9442fdda0bc1fb8faac6368b7dacdf4c3a399cbf539a0b3044bf4eccb972',
+              'assets/fx5/rift_open.webp': '5b0b6c285e18018ff82541089bbe43788efc11970818180edf94f8daa367e3cd',
+              'assets/fx5/soul_flame.webp': '429ad1c1230a9d51e7dca021ffab218dca88a741d40ce23c7114f60a4d2e4cbb',
+              'assets/fx5/thorn_crown.webp': '6fb1d528c99e37c184de5cf2398dfd306b758c266ee3f7f889e37bd5866e8877',
+              'assets/recruit/fantasy-parchment.webp': '5afaa8b2fe28753329bd33bc92ba197662273bcbeb8ec882fe49717820a6927f',
+              'assets/recruit/tavern-recruitment.webp': 'b36d04dc4e0f2cf8966d6f60acd3dc97d44035c6183f2c541b09459cfc4f9f54',
+              'assets/sfx/fxAcid-v183.wav': 'a33138eb48aaabc8ced6fa249f4b32d6acbff1eeb857ad0deb3d3ec7444908d6',
+              'assets/sfx/fxAxe-v183.wav': '388fd35d3aea7f8045f7bf6e0556d4448ab4ab0d4883d17d0ea99b9d3e9d43c1',
+              'assets/sfx/fxBlast-v183.wav': '25b97b98a9867d14a2e40aba932eddf6445e33c5519d70755ff03860ac38e818',
+              'assets/sfx/fxBlood-v183.wav': '6d9e0b2c67b0b0dc4447fb5fb5163654701fb82deaa9913c98838c68dd861c1f',
+              'assets/sfx/fxCharge-v183.wav': '29facf3ad3bc5ecb65c4e2fa6317ee310b1a249ebd9bc033f226844f7fcece70',
+              'assets/sfx/fxFire-v183.wav': '3a81167ce307bda85dcab5a4eada325cd4f632a566c61cdbd967ba80c82fadf5',
+              'assets/sfx/fxHoly-v183.wav': '150de81cfe401e32ba44d04ee1736db306f030f07909dfad634b39e07d2edab8',
+              'assets/sfx/fxIce-v183.wav': 'f52d504a17dfdaa22f29c7a7fc7efec2602d65c1b8c8e1aad9237d456b4d337d',
+              'assets/sfx/fxKatana-v183.wav': 'd8b058696a73caa34c8035149d7429d63d0e7cce7d464d767161cb14050ae0f2',
+              'assets/sfx/fxMelon-v183.wav': 'b1aaf8f201ce4fc9c1221a09a393c31e2d9e79db63bea6202ebee04d098612d9',
+              'assets/sfx/fxPetals-v183.wav': '0ffe541f927105a5aace1e36e616b951761214c668d0b6eda80a2821ce787655',
+              'assets/sfx/fxSeal-v183.wav': '806dc829ea94cdc1d8b3f490aea390ab554d7f182e56e3536129ae6d33d9b9e5',
+              'assets/sfx/fxSpear-v183.wav': 'bed7d840659f834c7e74cc9ebfc8b8a802eec0b26b87ab0dada04bf9b181faf0',
+              'assets/sfx/fxThunder-v183.wav': '8160dac5850b6ac7c1111d93cb40db3af93a7085eb092e2076b836030892fc6d',
+              'assets/sfx/fxWater-v183.wav': '7af97d0d28d0bb119f1f83c839a4864a7e4e52fb4e9ef93c9a92c22aa1192ff5',
+              'assets/sfx/fxWings-v183.wav': '98f62a2ff00d50bfc84296d67023676efcd8bd6fd9d3560b99d998eaeeacd270',
+              'assets/soul-constellation-v1.webp': '584e8bbb33734538c5ab9743747545f05a0265755fb79c08ac5e702768152f9f',
+              'g3.js': '0b814d7431593c9bb268ed67856dddea6d32626b4aa3304f5298bf9f12487a29',
+              'game.js': '9d9fc3989a74568a5437765b241e235d9ecd5eecc47f9e6e859729e45188fe4c',
+              'map-preload.js': '713b2eac55a030cd880e67fe9c161be83a22777d33933b686e6a189613d41c3a',
+              'runtime/config.js': '5c0f1e37b6ee23da2be12c9288803e37e4708723564250941efabe38fb1112c3',
+              'runtime/files.json': '3d3153f5b7a508dffb24f99f1e4e1dbd558b1327538936a131264d42b95e4f95',
+              'runtime/g2.pck.bin': 'b876e2891dc8b119b45c958d5aafef2da55a1b0690146f5c2d2df33224f14962',
+              'settings.js': '47a543f27e9bacde4dec315f1701b30d8b8de30d3a1818cfc30acc314870a52d',
+          }
+
+          def fetch(name):
+              url = site + name + '?v=release-0312'
+              data = subprocess.check_output(['curl', '-fsSL', '--proto', '=https', '--retry', '3',
+                                              '--max-time', '90', url])
+              if hashlib.sha256(data).hexdigest() != updates[name]:
+                  raise SystemExit('Unexpected response for ' + name)
+              return name, data
+
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              changes = dict(pool.map(fetch, updates))
+
+          with zipfile.ZipFile('base.zip') as base, zipfile.ZipFile(os.environ['WEB'], 'w') as out:
+              # Update both entry points locally to avoid including host-injected HTML.
+              for name in ['index.html', 'runtime/index.html']:
+                  html = base.read(name).replace(b'V0.3.11', b'V0.3.12').replace(b'release-0311', b'release-0312')
+                  for script in [b'game.js', b'settings.js']:
+                      html = html.replace(script + b'?v=release-0309', script + b'?v=release-0312')
+                  changes[name] = html
+              for name in sorted(set(base.namelist()) | changes.keys(), key=Path):
+                  info = zipfile.ZipInfo(name, (2026, 12, 25, 0, 0, 0))
+                  info.external_attr = 0o100644 << 16
+                  if Path(name).suffix in {'.js', '.css', '.html', '.txt', '.svg'}:
+                      info.compress_type = zipfile.ZIP_DEFLATED
+                  out.writestr(info, changes[name] if name in changes else base.read(name))
+              print('Web files:', len(out.filelist))
+
+          with open(os.environ['WEB'], 'rb') as fp:
+              digest = hashlib.file_digest(fp, 'sha256').hexdigest()
+          print('Web SHA-256:', digest)
+          if digest != os.environ['WEB_SHA']:
+              raise SystemExit('Web package verification failed')
+      - name: Publish verified assets and dispatch the existing Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$WEB_SHA  $WEB" | sha256sum -c -
+          echo "$APK_SHA  $APK" | sha256sum -c -
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          test "$latest" = v0.3.11
+          gh release create v0.3.12 "$WEB" "$APK" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title '边境开拓者 V0.3.12' \
+            --notes '全场景支持 38° 斜俯视，在营地设置或暂停菜单中可切回原视角。更新角色技能特效、音效和武器动作。安卓正式版为 build 361。'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.3.12" > published.json
+          python3 - <<'PY'
+          import os, json
+          release = json.load(open('published.json'))
+          expected = {os.environ[key]: 'sha256:' + os.environ[key + '_SHA'] for key in ('APK', 'WEB')}
+          actual = {asset['name']: asset.get('digest') for asset in release['assets'] if asset['state'] == 'uploaded'}
+          if release['draft'] or release['prerelease'] or actual != expected:
+              raise SystemExit('Published asset verification failed')
+          print('Verified assets:', actual)
+          PY
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
