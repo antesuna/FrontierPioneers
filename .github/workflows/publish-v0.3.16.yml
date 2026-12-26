@@ -1,0 +1,97 @@
+name: Publish Frontier Pioneers v0.3.16
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-v0.3.16.yml']
+
+permissions: {}
+concurrency: frontier-release-v0.3.16
+jobs:
+  release:
+    if: github.repository == 'antesuna/FrontierPioneers' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      actions: write
+    env:
+      WEB: FrontierPioneers_Web_V0.3.16.zip
+      APK: FrontierPioneers_V0.3.16_build365_offline.apk
+      WEB_SHA: '865d2f9f80fa9efcf4594c8ea406507913b93301af07742574e49537af6100b5'
+      APK_SHA: 'f0210dc9c008530afa41078c05e5152eaf0eb52c1cc94cdfe2ca701b9724033d'
+    steps:
+      - name: Fetch verified v0.3.15 base and signed Android build
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --retry 3 --max-time 300 -o base.zip 'https://github.com/antesuna/FrontierPioneers/releases/download/v0.3.15/FrontierPioneers_Web_V0.3.15.zip'
+          echo 'ae70d441e8ccff4ec3c46f3b066b6638887653e63ac79ede8fb54bfd8cd30146  base.zip' | sha256sum -c -
+          curl -fsSL --proto '=https' --retry 3 --max-time 360 -o "$APK" 'https://frontier-pioneers-apk.zxx981229.chatgpt.site/download'
+          echo "$APK_SHA  $APK" | sha256sum -c -
+      - name: Assemble official web package from changed public assets
+        shell: python
+        run: |
+          import hashlib, os, subprocess, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          site = 'https://frontier-pioneers-release.zxx981229.chatgpt.site/'
+          updates = {
+              'g3.js': '2dcb21b08455dcf8814cc966b980b30a7288a43d050622010567d9ceefaadcd8',
+              'map-preload.js': 'c03d24b5e10e7a0b6e21e0cc391090f53204a0eff6e665ff5422198b503e1e5c',
+              'runtime/config.js': '35e8976a8fefd7b5657071cbb27096153960fdbda91a94fcb8d07f44c9a5f242',
+              'runtime/g2.pck.bin': '4d32f9b4d54ecf3a52d171b9f2b43ad3cd1e59fcb67d682535e3063c0b35f423',
+          }
+
+          def fetch(name):
+              url = site + name + '?v=release-0316'
+              data = subprocess.check_output(['curl', '-fsSL', '--proto', '=https', '--retry', '3',
+                                              '--max-time', '90', url])
+              if hashlib.sha256(data).hexdigest() != updates[name]:
+                  raise SystemExit('Unexpected response for ' + name)
+              return name, data
+
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              changes = dict(pool.map(fetch, updates))
+
+          with zipfile.ZipFile('base.zip') as base, zipfile.ZipFile(os.environ['WEB'], 'w') as out:
+              # Update both entry points locally to avoid including host-injected HTML.
+              for name in ['index.html', 'runtime/index.html']:
+                  html = base.read(name).replace(b'V0.3.15', b'V0.3.16').replace(b'release-0315b', b'release-0316')
+                  changes[name] = html
+              for name in sorted(set(base.namelist()) | changes.keys(), key=Path):
+                  info = zipfile.ZipInfo(name, (2026, 12, 26, 0, 0, 0))
+                  info.external_attr = 0o100644 << 16
+                  if Path(name).suffix in {'.js', '.css', '.html', '.txt', '.svg'}:
+                      info.compress_type = zipfile.ZIP_DEFLATED
+                  out.writestr(info, changes[name] if name in changes else base.read(name))
+              print('Web files:', len(out.filelist))
+
+          with open(os.environ['WEB'], 'rb') as fp:
+              digest = hashlib.file_digest(fp, 'sha256').hexdigest()
+          print('Web SHA-256:', digest)
+          if digest != os.environ['WEB_SHA']:
+              raise SystemExit('Web package verification failed')
+      - name: Publish verified assets and dispatch the existing Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$WEB_SHA  $WEB" | sha256sum -c -
+          echo "$APK_SHA  $APK" | sha256sum -c -
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          test "$latest" = v0.3.15
+          gh release create v0.3.16 "$WEB" "$APK" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title '边境开拓者 V0.3.16' \
+            --notes '重绘银月森林与龙谷入口的山壁和 16 条坡道两端的道路。弯道内外侧沿平滑曲线过渡，坡口两侧的山壁以圆弧收进路肩，修正山壁横截路面和桥头路缘错位。保留原有通行路线、碰撞范围与视角切换。安卓正式版为 build 365，支持覆盖安装。'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.3.16" > published.json
+          python3 - <<'PY'
+          import os, json
+          release = json.load(open('published.json'))
+          expected = {os.environ[key]: 'sha256:' + os.environ[key + '_SHA'] for key in ('APK', 'WEB')}
+          actual = {asset['name']: asset.get('digest') for asset in release['assets'] if asset['state'] == 'uploaded'}
+          if release['draft'] or release['prerelease'] or actual != expected:
+              raise SystemExit('Published asset verification failed')
+          print('Verified assets:', actual)
+          PY
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
+
