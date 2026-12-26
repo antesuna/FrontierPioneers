@@ -1,0 +1,169 @@
+name: Publish Frontier Pioneers v0.3.18
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-v0.3.18.yml']
+
+permissions: {}
+concurrency: frontier-release-v0.3.18
+jobs:
+  release:
+    if: github.repository == 'antesuna/FrontierPioneers' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      actions: write
+    env:
+      WEB: FrontierPioneers_Web_V0.3.18.zip
+      APK: FrontierPioneers_V0.3.18_build367_offline.apk
+      WEB_SHA: 'ee4765d7c288bddac18acddb8419db3efeba9338704d23bb5e661b1451e050c5'
+      APK_SHA: '3c85926dc9db9f1f804ca7c99477bd6891ecae9ba9a57ce147b4ea60df069cf8'
+    steps:
+      - name: Check the preceding stable release
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --retry 3 --max-time 300 -o base.zip 'https://github.com/antesuna/FrontierPioneers/releases/download/v0.3.17/FrontierPioneers_Web_V0.3.17.zip'
+          echo 'a37f4618b0cd6dd5d455e56e1a1db1056e4091718db59d0cd3cd2af999b53779  base.zip' | sha256sum -c -
+      - name: Assemble the two prebuilt packages from verified GitHub objects
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, subprocess, time, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          # Signed release bytes are transferred as Git objects outside the source tree.
+          # Keep the APK signature and the exact compressed ZIP records from the official build.
+          def fetch(oid):
+              path = 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/git/blobs/' + oid
+              for attempt in range(4):
+                  try:
+                      data = subprocess.check_output(['gh', 'api', '-H', 'Accept: application/vnd.github.raw+json', path], timeout=90)
+                      def matches(b):
+                          header = ('blob ' + str(len(b))).encode() + bytes([0])
+                          return hashlib.sha1(header + b).hexdigest() == oid
+                      if not matches(data) and data.startswith(b'{'):
+                          data = base64.b64decode(json.loads(data)['content'])
+                      if not matches(data):
+                          raise ValueError('Git object check failed: ' + oid)
+                      return data
+                  except (subprocess.SubprocessError, ValueError, KeyError):
+                      if attempt == 3:
+                          raise
+                      time.sleep(2 ** (attempt + 1))
+
+          changes = fetch('fd1456a5124c2432700d2e9e8b8dc2200a035ee4')
+          if len(changes) != 6331762 or hashlib.sha256(changes).hexdigest() != '72b5910be661c729acfe228fd6f88716448a5944530d5efbfcf54c85afdbddda':
+              raise SystemExit('Invalid web package changes')
+          # Offsets refer to the checked V0.3.17 ZIP. Replace six local records,
+          # followed by the entire V0.3.18 central directory.
+          records = [
+              (234766689, 234773979, 7290),
+              (234867078, 234875042, 7964),
+              (234936017, 234938906, 2889),
+              (235073255, 235073513, 261),
+              (235262898, 241364110, 6178814),
+              (250928778, 250930864, 2086),
+          ]
+          web = Path(os.environ['WEB'])
+          apk = Path(os.environ['APK'])
+          with open('base.zip', 'rb') as base, web.open('wb') as out:
+              cursor = 0
+              for start, end, length in records:
+                  out.write(base.read(start - base.tell()))
+                  base.seek(end)
+                  out.write(changes[cursor:cursor + length])
+                  cursor += length
+              out.write(base.read(254949465 - base.tell()))
+              out.write(changes[cursor:])
+
+          def verify(file, digest):
+              with file.open('rb') as fp:
+                  actual = hashlib.file_digest(fp, 'sha256').hexdigest()
+              if actual != digest:
+                  raise SystemExit('Package checksum mismatch: ' + file.name)
+              print(file.name, 'verified SHA-256:', actual, flush=True)
+          verify(web, os.environ['WEB_SHA'])
+          with zipfile.ZipFile(web) as site:
+              if len(site.infolist()) != 1607 or site.testzip() or b'V0.3.18' not in site.read('index.html'):
+                  raise SystemExit('Unexpected web contents')
+              print('Web files:', len(site.infolist()), flush=True)
+
+          parts = [
+              '23503e596ce016122225c117c70f24c044d0ee1b',
+              '68045dcdd5a62f2568d7eb8289592687ad7f98f5',
+              '277868793356761be886a8a6bdf6f3cdfc3b4f0b',
+              'e92c8756cd3b57bf9d117ba6e1bc74febcafc1f8',
+              '4767089487e69aa9a8179ae343623fddc6ff4904',
+              '36a9c0c291fb0331b44ed19fa600068af28df906',
+              '12afa168af81d316982f6ac30c63e557584cd467',
+              '33b628de3b95f452847faef3043e9b570dfe517b',
+              '8bf593295281526c43925b2a0dfb025bd8bbe41b',
+              '167f3520d1c93c6050c76a3c2543cc63bd96fec1',
+              '673cb9d439cfee8fed154870453c26f50c56e986',
+              '20c7d4d019e98dcdecb3ececf568a152e31de56c',
+              'ca510b849608f61c23c701be0bbccb1b1e34cf63',
+              '952869ffeea29538c2c1b0def35f919166b6231d',
+              '5b3d5260b110d4ffea13e24525df9e3ae34f8d5d',
+              '81eb04d01e54c484668bf4660e1b7c717238f654',
+              '82645b7097ca030137259575c540039f3216abca',
+              '3abb1814aa192680a2ff716137ca5a48c08d3436',
+              '14e26e082b7139429ab78f234e80188c1fe7d7fe',
+              'dd726c4da15af004fe16a0c819e0078803bb8e73',
+              'dd7683e4dac323c8ebf42890fd2d732babb2e252',
+              '5e68c559ac68cad7a6cf57fa8897302dd5e85991',
+              '2787712c8206aa24cc5a7f585d75085a12589ffb',
+              '246706a85b4455575ca0fbe90112e6535dc8f828',
+              'a9709e019ca91c07524f465a26c20c13936a2021',
+              '27c21cba2a4d5ba68212b6db059c1711c39f1838',
+              '088a1f93a171981751281291f58676cd57fe0114',
+              '6cf496bc9eb98a67be502dd0d9820e913ca54a8d',
+              '89846ca372c5bb888fbaa5ed398293fd67a8d6c7',
+              '18e1240e0ad4b9bd0040273b6ddb62d43f8edfc9',
+              '0a20536e80bf2b6455db9d57351c4ae5ab92110e',
+              'bbfc12961719961dce36988883ad606e76c34bec',
+              '41e3d91386302b4b3cd603969c75f84549b9e37c',
+              '8cde54b8fb2c2b001c6657114dc7b28659505506',
+              '07c45019394fb93cf1903a471a178e3009d49791',
+              '4da30ec697377d233f5c06a3cc466fd8956c9a36',
+              '789c6e9d4da3ebc089126cb9e38c87e4bd671697',
+              '7da9e4884010f73d7ea35e7a707c7deb4de5f6fe',
+              'c692d6e380ddfe5c1e11d8431e77a0a2ac1d18c6',
+              'aebce3b80040d931e9017f974e19cef4a0e3985a',
+              '8b36d06e49f7e0eb105fa906a8b066a4b6627722',
+              '6bb283a4ffc9354f5da28e96a83ed4480cfbf901',
+              'd236d72ab1679c87d4325ca6e363a0502479f07a',
+          ]
+          with apk.open('wb') as out, ThreadPoolExecutor(max_workers=3) as pool:
+              for data in pool.map(fetch, parts):
+                  out.write(data)
+          verify(apk, os.environ['APK_SHA'])
+          with zipfile.ZipFile(apk) as package:
+              if package.testzip() or 'assets/game.fpr' not in package.namelist():
+                  raise SystemExit('Invalid Android package')
+      - name: Publish verified assets and dispatch the existing Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$WEB_SHA  $WEB" | sha256sum -c -
+          echo "$APK_SHA  $APK" | sha256sum -c -
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          test "$latest" = v0.3.17
+          gh release create v0.3.18 "$WEB" "$APK" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title '边境开拓者 V0.3.18' \
+            --notes '重绘银月森林和龙谷入口的河流和河岸。河湾、河口与水潭改为连续弧线，修正跨山脊水面，并让龙谷 E1 的瀑布贴合山壁和下游河道。保留原有水流动画、流向、桥面及通行判定。原视角和 38° 斜俯视均已更新。安卓正式版为 build 367，支持覆盖安装。'
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/v0.3.18" > published.json
+          python3 - <<'PY'
+          import os, json
+          release = json.load(open('published.json'))
+          expected = {os.environ[key]: 'sha256:' + os.environ[key + '_SHA'] for key in ('APK', 'WEB')}
+          actual = {asset['name']: asset.get('digest') for asset in release['assets'] if asset['state'] == 'uploaded'}
+          if release['draft'] or release['prerelease'] or actual != expected:
+              raise SystemExit('Published asset verification failed')
+          print('Verified assets:', actual)
+          PY
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
+
