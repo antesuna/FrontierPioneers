@@ -1,0 +1,167 @@
+name: Publish Frontier Pioneers v0.3.20
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-v0.3.20.yml']
+
+permissions: {}
+concurrency: frontier-release-v0.3.20
+jobs:
+  release:
+    if: github.repository == 'antesuna/FrontierPioneers' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      actions: write
+    env:
+      WEB: FrontierPioneers_Web_V0.3.20.zip
+      APK: FrontierPioneers_V0.3.20_build369_offline.apk
+      WEB_SHA: '735495c27c4923c887bba5351617e0fe0d6f34263522a6547beb40907c9300ec'
+      APK_SHA: '09b6429adfd16a1a221e6a9d77721e1da773701dbfa2a4c98758f50fdeda099f'
+    steps:
+      - name: Check the previous official web package
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --retry 3 --max-time 300 -o base.zip 'https://github.com/antesuna/FrontierPioneers/releases/download/v0.3.19/FrontierPioneers_Web_V0.3.19.zip'
+          echo 'b93b6a6f3a6ebb80181647e68d1b8c907a1f8a96d0cc83f4067d3a8ef54680c4  base.zip' | sha256sum -c -
+      - name: Assemble and verify the two prebuilt release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, gzip, hashlib, json, os, struct, subprocess, time, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          def fetch(oid):
+              path = 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/git/blobs/' + oid
+              for attempt in range(4):
+                  try:
+                      data = subprocess.check_output(['gh', 'api', '-H', 'Accept: application/vnd.github.raw+json', path], timeout=90)
+                      def matches(b):
+                          header = ('blob ' + str(len(b))).encode() + bytes([0])
+                          return hashlib.sha1(header + b).hexdigest() == oid
+                      if not matches(data) and data.startswith(b'{'):
+                          data = base64.b64decode(json.loads(data)['content'])
+                      if not matches(data):
+                          raise ValueError('Git object check failed: ' + oid)
+                      return data
+                  except (subprocess.SubprocessError, ValueError, KeyError):
+                      if attempt == 3:
+                          raise
+                      time.sleep(2 ** (attempt + 1))
+
+          def verify(file, digest):
+              with file.open('rb') as fp:
+                  actual = hashlib.file_digest(fp, 'sha256').hexdigest()
+              if actual != digest:
+                  raise SystemExit('Package checksum mismatch: ' + file.name)
+              print(file.name, 'verified SHA-256:', actual, flush=True)
+
+          def assemble(parts, dest, expected):
+              with dest.open('wb') as out, ThreadPoolExecutor(max_workers=3) as pool:
+                  for data in pool.map(fetch, parts):
+                      out.write(data)
+              verify(dest, expected)
+
+          web, apk = Path(os.environ['WEB']), Path(os.environ['APK'])
+          patch = Path('changes.gz')
+          assemble([
+              'd0e7126a6e7508dc899f09ac462f723f6eda8702',
+              '735b130f48fd46f2c818a1c9a4fcab4313732f69',
+          ], patch, 'a2da83bb53783a3156907797020e7c63715e383b3dafc34004aa9679cffa94ba')
+
+          # Preserve the exact ZIP headers and compression used for the official build.
+          # Each record supplies new bytes, then references an unchanged range of the old ZIP.
+          with gzip.open(patch, 'rb') as changes, open('base.zip', 'rb') as base, web.open('wb') as out:
+              if changes.read(8) != b'FP-WEB-1':
+                  raise SystemExit('Invalid web delta header')
+              while True:
+                  literal, start, size = struct.unpack('<III', changes.read(12))
+                  out.write(changes.read(literal))
+                  if size == 0:
+                      break
+                  base.seek(start)
+                  out.write(base.read(size))
+              if changes.read(1):
+                  raise SystemExit('Unexpected data at end of web delta')
+          verify(web, os.environ['WEB_SHA'])
+          with zipfile.ZipFile(web) as site:
+              if len(site.infolist()) != 1614 or site.testzip() or b'V0.3.20' not in site.read('index.html'):
+                  raise SystemExit('Invalid web build')
+              print('Web files:', len(site.infolist()), flush=True)
+
+          # Download the final signed APK byte-for-byte. No package signing material is needed here.
+          assemble([
+              '3de932ce795dfeb8668257b461c2eecd07c52b72',
+              '43af31126b995a36eb17becbeef716a3050204f8',
+              '72b8c938cc1c59eaedbd11ea6069c57607337a21',
+              '2884b3bf3e79746b0092ab0c9acda1ae130e41b9',
+              'e6b4a4b33a8ab71ddf3e82d0873d9b4b2ae10ad2',
+              '8579213b4cee99ad731f6027d1d1f5d5c2da7245',
+              '69ad056f7db84674fc853de3ceca0f6c6177476a',
+              'ff1685eb8dac5c0d72feebbfb1bf6ef4dc180c32',
+              '5238552a81280e097f3e4258af52fc21d3a905a9',
+              '065d00873d7c9c0a294c0824805ab31a237aef65',
+              'ea7c239ea6938514b91d08568bf4d0fb57009dcb',
+              'e944a220b917d75b619388ac6226b1e3d5c11564',
+              '8911bea2b93d6a6303371f1b8acea0839e475bc9',
+              '79a8135763a5247c35f63acd0ce2df52658ef62c',
+              'f12ffee7318ce95d5e215b84ee07dad6500873c7',
+              '5e96ae14a9d173d00f8fff21b875c22336da3660',
+              'b44ec81afc5682060f3ec745ba935cfce56543e1',
+              'a23a313f78f6986156f27afda669e4eb53db7c4f',
+              '22c1d45a13a830146bcc3d703d33511efe585809',
+              'e53294c9049f66914e8f4f35084518f74c75d3b1',
+              'bd77e9787f902dfe58a64ffa3d5b7ead31b9213e',
+              '4d545afc0ff8a8c4e18bfd3a8d83fb9ced6af519',
+              '49e758ef13e044eaf2f3faf461b82a92a1b3060e',
+              'e69e2c28b3a3f0eba3be96094a46e116371a7eaa',
+              '317e5f65f40d08fac6e0618a3a559c013ca47328',
+              'bd948aec305b8f6168a33c4a8989e5d9513dde7f',
+              'd0cb29132ddd4ea98bd338caa063c652f8f2431a',
+              '020592004c7b2b6839169f3c94ff526d3860bd30',
+              '38d48df5d2034cef4e093c098ec641fab4436141',
+              '76cb7a35473040a4c5199a22eca664fa14105138',
+              '9f752542cb440f6abc252b52049ed3fa885d1c35',
+              '1481adc86e11fe947df585a97e7f23d7a1398602',
+              '9ec5e6f16455904201d3c75833aaaae91a8a658c',
+              'e821373ac171e4e6b4f2fe4728b58b30742a701d',
+              'e2880848bb2c775d3fdf93736752c118754ec84a',
+              'b0944b37d37c7a762fe62539f9e436d7c5146776',
+              'f11131930bab02972fecec008951360b248533cd',
+              '114f8aa398034c9a89151ab348a789a77f761a48',
+              'c4dccb02e68ac235e3e6d56e12c803f35d138ea8',
+              '44b541ab5e1fc3b0e9f604a6299e9c253fd13e70',
+              'cedd889bb780149deb121cf3dc29fca028081c07',
+              '28db7e52e23f8d5debe8830fc79484c516d9bb58',
+              '132eeffbcf0202ceed3af88c7f78de51c74b6114',
+          ], apk, os.environ['APK_SHA'])
+          with zipfile.ZipFile(apk) as package:
+              if package.testzip() or 'assets/game.fpr' not in package.namelist():
+                  raise SystemExit('Invalid Android package')
+
+      - name: Publish the verified release and trigger the Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$WEB_SHA  $WEB" | sha256sum -c -
+          echo "$APK_SHA  $APK" | sha256sum -c -
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          test "$latest" = v0.3.19
+          gh release create v0.3.20 "$WEB" "$APK" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title '边境开拓者 V0.3.20' \
+            --notes '重绘龙谷地下城全部 60 个房间的墙顶、立面、转角、门洞和火盆，修正墙面朝向与明暗。合入两轮 2.5D 特效调整，覆盖全角色技能和试炼之地专属强化，包括维利希尔的奥义和「雷狱主宰·风暴雷域」。战斗数值与地图碰撞保持不变。安卓正式版 build 369 沿用原签名，支持覆盖安装并保留存档。'
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > published.json
+          python3 - <<'PY'
+          import os, json
+          release = json.load(open('published.json'))
+          expected = {os.environ[key]: 'sha256:' + os.environ[key + '_SHA'] for key in ('APK', 'WEB')}
+          actual = {asset['name']: asset.get('digest') for asset in release['assets'] if asset['state'] == 'uploaded'}
+          if release['tag_name'] != 'v0.3.20' or release['draft'] or release['prerelease'] or actual != expected:
+              raise SystemExit('Published asset verification failed')
+          print('Verified assets:', actual)
+          PY
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
