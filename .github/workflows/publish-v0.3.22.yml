@@ -1,0 +1,187 @@
+name: Publish Frontier Pioneers v0.3.22
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/publish-v0.3.22.yml']
+
+permissions: {}
+concurrency: frontier-release-v0.3.22
+jobs:
+  release:
+    if: github.repository == 'antesuna/FrontierPioneers' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: write
+      actions: write
+    env:
+      WEB: FrontierPioneers_Web_V0.3.22.zip
+      APK: FrontierPioneers_V0.3.22_build371_offline.apk
+      WEB_SHA: '4ad725f87960915f1eb82edbf427f6b0349c6fa23b7c4d8ae61caffbd3e00fba'
+      APK_SHA: 'bb3d0472bbd4180e84fe6924ccb603b25b30d642bc3e4314dedb9ccc0bf5ec82'
+    steps:
+      - name: Check the previous official web package
+        run: |
+          set -euo pipefail
+          curl -fsSL --proto '=https' --retry 3 --max-time 300 -o base.zip 'https://github.com/antesuna/FrontierPioneers/releases/download/v0.3.21/FrontierPioneers_Web_V0.3.21.zip'
+          echo 'f289c57b2a2687d8c22227da44f642078848ce2d05a7f1ea36e9f546d36d0d09  base.zip' | sha256sum -c -
+      - name: Assemble official web package from changed public assets
+        shell: python
+        run: |
+          import hashlib, os, subprocess, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          site = 'https://frontier-pioneers-release.zxx981229.chatgpt.site/'
+          updates = {
+              'assets/vfx/boss-shield-0322.webp': 'de6eb58545589a36e197e6eb1081a3eeb2898f3baa0bcc54e6c6066f0e316d7e',
+              'assets/vfx/boss-wolf-0322.webp': '4b0cf9551b2ae6239a9d62895cdeff693f2fa7905df2425458f49e8ee4827a6a',
+              'runtime/config.js': '3f45ea56d22f6981ba07562b040b2967afdfa064783c359077346d9114eaa76a',
+              'runtime/files.json': '6caa924938fdff63c98a07321f1451b79634e94b94ab73a238f40d48c8c8f67d',
+              'runtime/g2.pck.bin': '19ff56e8e53f24751d4c2f0f57997162829a3e09c1b5ac45db44554f922e43c2',
+          }
+
+          def fetch(name):
+              url = site + name + '?v=release-0322'
+              data = subprocess.check_output(['curl', '-fsSL', '--proto', '=https', '--retry', '3',
+                                              '--max-time', '90', url])
+              if hashlib.sha256(data).hexdigest() != updates[name]:
+                  raise SystemExit('Unexpected response for ' + name)
+              return name, data
+
+          with ThreadPoolExecutor(max_workers=4) as pool:
+              changes = dict(pool.map(fetch, updates))
+
+          with zipfile.ZipFile('base.zip') as base, zipfile.ZipFile(os.environ['WEB'], 'w') as out:
+              # Apply the version label before any host-specific HTML is injected.
+              changes['index.html'] = base.read('index.html').replace(b'V0.3.21', b'V0.3.22')
+              for name in sorted(set(base.namelist()) | changes.keys(), key=Path):
+                  info = zipfile.ZipInfo(name, (2026, 12, 27, 0, 0, 0))
+                  info.external_attr = 0o100644 << 16
+                  if Path(name).suffix in {'.js', '.css', '.html', '.txt', '.svg'}:
+                      info.compress_type = zipfile.ZIP_DEFLATED
+                  out.writestr(info, changes[name] if name in changes else base.read(name))
+              print('Web files:', len(out.filelist))
+
+          with open(os.environ['WEB'], 'rb') as fp:
+              digest = hashlib.file_digest(fp, 'sha256').hexdigest()
+          print('Web SHA-256:', digest)
+          if digest != os.environ['WEB_SHA']:
+              raise SystemExit('Web package verification failed')
+          with zipfile.ZipFile(os.environ['WEB']) as site_archive:
+              if len(site_archive.infolist()) != 1618 or site_archive.testzip() or b'V0.3.22' not in site_archive.read('index.html'):
+                  raise SystemExit('Invalid web build')
+      - name: Verify the signed Android release package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: python
+        run: |
+          import base64, hashlib, json, os, subprocess, time, zipfile
+          from concurrent.futures import ThreadPoolExecutor
+          from pathlib import Path
+
+          def fetch(oid):
+              path = 'repos/' + os.environ['GITHUB_REPOSITORY'] + '/git/blobs/' + oid
+              for attempt in range(4):
+                  try:
+                      data = subprocess.check_output(['gh', 'api', '-H', 'Accept: application/vnd.github.raw+json', path], timeout=90)
+                      def matches(b):
+                          header = ('blob ' + str(len(b))).encode() + bytes([0])
+                          return hashlib.sha1(header + b).hexdigest() == oid
+                      if not matches(data) and data.startswith(b'{'):
+                          data = base64.b64decode(json.loads(data)['content'])
+                      if not matches(data):
+                          raise ValueError('Git object check failed: ' + oid)
+                      return data
+                  except (subprocess.SubprocessError, ValueError, KeyError):
+                      if attempt == 3:
+                          raise
+                      time.sleep(2 ** (attempt + 1))
+
+          def verify(file, digest):
+              with file.open('rb') as fp:
+                  actual = hashlib.file_digest(fp, 'sha256').hexdigest()
+              if actual != digest:
+                  raise SystemExit('Package checksum mismatch: ' + file.name)
+              print(file.name, 'verified SHA-256:', actual, flush=True)
+
+          def assemble(parts, dest, expected):
+              with dest.open('wb') as out, ThreadPoolExecutor(max_workers=3) as pool:
+                  for data in pool.map(fetch, parts):
+                      out.write(data)
+              verify(dest, expected)
+
+          apk = Path(os.environ['APK'])
+          # Use the exact signed APK. Release signing material stays off GitHub.
+          assemble([
+              '3de932ce795dfeb8668257b461c2eecd07c52b72',
+              '43af31126b995a36eb17becbeef716a3050204f8',
+              '72b8c938cc1c59eaedbd11ea6069c57607337a21',
+              '8395b4b202bcbc8b5979ee85dabddff2e48e6759',
+              '9ad6fc63be842fa4000dc60bd9b0754084944427',
+              'd2e7fbdea17acf3b997a7a089678bd30a5366032',
+              '69e833d19a10b680ee3f3419b1af6d8bfc8af29f',
+              'b4a27f4e67ca8d16950358c6d0413f3aa2a77dc3',
+              '93188b11eec97548f6aea3d224f5551b9569b8d3',
+              '6a5d9be24557f0789de24877abcece7ecc758375',
+              '707011ed1439b63d9b352839ba06f11d9f94e5dc',
+              'bda3f0fd3dbad46c4360cab4b9767e9c000cb5c2',
+              '72c1b11304ff6cf78e1ffcf8bded986231184c77',
+              'c84424b1959d4b6a25872cf06051890e8c76b7f7',
+              'f8c2a4383b41463af23b4cba1c5c6e0d0b24281a',
+              'f1ef19c35a0c8cc5fedb33497eed8d452e4e240a',
+              'd677d11be68a1ff08fbda6272fbe3a445fff9f86',
+              '6d460aff7b441f6724fc6e646d7c04a44a8de8b6',
+              '939f1aa3885e3dfd149a1ce2999d041ce34ee6a6',
+              '6d62a4a6658136b1777820c56b60b283fb93f5ae',
+              '6a22b7ef2f29bdf8b5a8b3c5fbf6a20e0c9b245a',
+              '3a05d005a7f9c699d4558d0afdbaf90bbde7dc5d',
+              'cf966e6607d9c38fcee14613c8dcd8f86b15be05',
+              '94ba479b2a5b8cb2efd500c47855a70eb4810a11',
+              '0adf1113f6b7f9ef9f7fdc9eb2751e34dce69939',
+              'f7968bee8d871884a1244e81cae1f0cf69008ca5',
+              'c6cad6f0f86e7bbbb012e1c08dad074e310294ac',
+              '6d353fadcd20593a666925f7bc16d685c39da8f7',
+              'a37b85552969eb2d0110ec6674c3bdde808acc4d',
+              '0ac3c022b6e5c80e1b3b21d058755a99eae3f197',
+              '9ef9df7213920c4664a66cd1406265f203fe6f0c',
+              'ed94846b2cb9b2939e46c550a0f0e84b3313eb28',
+              '2efc53c268602576f724882bd49810c86d0affe0',
+              'cd5f18d0e6a737b40a306fd76806bcc080aeb0c4',
+              '8d55119a501ae0ae31aacdb2c4c5a4d5e3cad0de',
+              '1d6ae99c33e24fb7582fa26dc160d2c88677a427',
+              'd7ce5c6604b36cf35c7ab04906485c4a07a77d0f',
+              '70a87f8f67fc61f443e0672e7a4cacca10434217',
+              '3c80ba2c61acd3e9e734d705d3d8e796de4ccd4d',
+              'e9c3c9421d3e5e4b2a2efe655a5ea0de533f59ed',
+              'eaaf439670a19be706ffa50413d53d91db47aa83',
+              '96a660152335d16d66a63448d4e0ce0b0bbb82f3',
+              '96225292c8f0dbc9983c68da0e3fe6921b09860d',
+          ], apk, os.environ['APK_SHA'])
+          with zipfile.ZipFile(apk) as package:
+              if package.testzip() or 'assets/game.fpr' not in package.namelist():
+                  raise SystemExit('Invalid Android package')
+
+      - name: Publish the verified release and trigger the Pages deployment
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "$WEB_SHA  $WEB" | sha256sum -c -
+          echo "$APK_SHA  $APK" | sha256sum -c -
+          latest=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq '.tag_name')
+          test "$latest" = v0.3.21
+          gh release create v0.3.22 "$WEB" "$APK" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --latest \
+            --title '边境开拓者 V0.3.22' \
+            --notes '更新 6 位首领的 18 项技能特效，包括银月狼王的月光轰击、哥布林国王的拔刀斩、天空龙王的风暴吐息、赫忒萝的深渊魔眼、暗影史莱姆的腐蚀喷射和哥布林圣武士的圣盾冲锋。2D 和 2.5D 视角同步生效，技能伤害、判定范围和释放时机保持不变。安卓离线版 build 371 沿用原正式签名。'
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > published.json
+          python3 - <<'PY'
+          import os, json
+          release = json.load(open('published.json'))
+          expected = {os.environ[key]: 'sha256:' + os.environ[key + '_SHA'] for key in ('APK', 'WEB')}
+          actual = {asset['name']: asset.get('digest') for asset in release['assets'] if asset['state'] == 'uploaded'}
+          if release['tag_name'] != 'v0.3.22' or release['draft'] or release['prerelease'] or actual != expected:
+              raise SystemExit('Published asset verification failed')
+          print('Verified assets:', actual)
+          PY
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
