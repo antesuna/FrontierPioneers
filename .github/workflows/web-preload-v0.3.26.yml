@@ -1,0 +1,121 @@
+name: Repair V0.3.26 web preloading
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/web-preload-v0.3.26.yml']
+
+permissions: {}
+concurrency: frontier-release-v0.3.26
+jobs:
+  web:
+    if: github.repository == 'antesuna/FrontierPioneers' && github.ref == 'refs/heads/main' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+    env:
+      WEB: FrontierPioneers_Web_V0.3.26.zip
+      OLD: '3c8cfc796b76f1f72acbc9384905f880368721b75459fb15b3385a5d71850027'
+      NEW: 'cfa58bfbf72ac2a864efdf0ac143f144ee21f49cd17e9e2a87114db7c747d0ca'
+      APK: FrontierPioneers_V0.3.26_build375_offline.apk
+      ANDROID_SHA: 'fbc35bef65dfb5749f86375fcf5ab33ebbf019d768a56c38097f125c7aa8f851'
+    steps:
+      - name: Check the stable web package and the unchanged Android asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+        id: current
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > initial.json
+          jq -e '.tag_name=="v0.3.26" and (.draft or .prerelease | not)' initial.json
+          jq -e --arg a "$APK" --arg d "sha256:$ANDROID_SHA" 'any(.assets[]; .name==$a and .state=="uploaded" and .digest==$d)' initial.json
+          digest=$(jq -er --arg a "$WEB" '.assets[] | select(.name==$a and .state=="uploaded") | .digest' initial.json)
+          if [[ "$digest" == "sha256:$NEW" ]]; then
+            echo 'updated=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          test "$digest" = "sha256:$OLD"
+          curl -fsSL --retry 3 --proto '=https' --max-time 300 -o previous.zip "https://github.com/$GITHUB_REPOSITORY/releases/download/v0.3.26/$WEB"
+      - name: Reproduce the official build with the three web entry changes
+        if: steps.current.outputs.updated != 'true'
+        shell: python
+        run: |
+          import hashlib, os, zipfile
+          from pathlib import Path
+
+          # Only the web entry points differ from the original v0.3.26 package.
+          # Official site source 86aa2b94147f3d037eb6c7e4d15c0ee6e1e8795f.
+          def check(path, digest):
+              with path.open("rb") as stream:
+                  if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                      raise SystemExit("Unexpected archive: " + path.name)
+
+          def change(data, before, after):
+              if data.count(before) != 1:
+                  raise SystemExit("Unexpected loader contents")
+              return data.replace(before, after)
+
+          def patch(name, data):
+              if name == "index.html":
+                  return change(data, b'src="g3.js?v=release-0326"', b'src="g3.js?v=release-0326-preload1"')
+              if name == "g3.js":
+                  return change(data, b"runtime/index.html?v=release-0326'", b"runtime/index.html?v=release-0326-preload1'")
+              if name != "runtime/index.html":
+                  return data
+              data = change(data, b" async function inventory(){", b""" // Fetch/cache responses belong to the parent window. Godot tests instanceof
+           // ArrayBuffer in this iframe, so pass a local byte view, including for icon slices.
+           function preload(path,buf,offset=0,size=buf.byteLength){
+            return engine.preloadFile(new Uint8Array(buf,offset,size),'/tmp/g3/'+path);
+           }
+           async function inventory(){""")
+              data = change(data, b"await engine.preloadFile(buf.slice(off,off+size),'/tmp/g3/'+key);", b"await preload(key,buf,off,size);")
+              return change(data, b"await engine.preloadFile(await r.arrayBuffer(),'/tmp/g3/'+path);", b"await preload(path,await r.arrayBuffer());")
+
+          base = Path("previous.zip")
+          target = Path(os.environ["WEB"])
+          check(base, os.environ["OLD"])
+          with zipfile.ZipFile(base) as source, zipfile.ZipFile(target, "w") as dest:
+              for entry in source.infolist():
+                  data = patch(entry.filename, source.read(entry))
+                  dest.writestr(entry, data)
+          check(target, os.environ["NEW"])
+          print("Verified web edition", os.environ["NEW"])
+      - name: Stage the new web asset and verify it before switching the download
+        if: steps.current.outputs.updated != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          stage="preload-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
+          backup="web-before-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT.zip"
+          old_id=$(jq -er --arg a "$WEB" '.assets[] | select(.name==$a) | .id' initial.json)
+          mv "$WEB" "$stage"
+          gh release upload v0.3.26 "$stage" --repo "$GITHUB_REPOSITORY"
+          gh api "$repo/releases/latest" > staged.json
+          jq -e --argjson id "$old_id" --arg w "$WEB" --arg sum "sha256:$OLD" '.tag_name=="v0.3.26" and any(.assets[]; .id==$id and .name==$w and .digest==$sum)' staged.json
+          new_id=$(jq -er --arg a "$stage" --arg d "sha256:$NEW" '.assets[] | select(.name==$a and .state=="uploaded" and .digest==$d) | .id' staged.json)
+          rename_asset() {
+            gh api --silent -X PATCH "$repo/releases/assets/$1" -f name="$2"
+          }
+          rename_asset "$old_id" "$backup"
+          if ! rename_asset "$new_id" "$WEB"; then
+            rename_asset "$old_id" "$WEB"
+            exit 1
+          fi
+          gh api "$repo/releases/latest" > published.json
+          jq -e --argjson id "$new_id" --arg w "$WEB" --arg sum "sha256:$NEW" '.tag_name=="v0.3.26" and any(.assets[]; .id==$id and .name==$w and .digest==$sum and .state=="uploaded")' published.json
+          gh api --silent -X DELETE "$repo/releases/assets/$old_id"
+      - name: Verify both release assets and publish the web edition on Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$GITHUB_REPOSITORY/releases/latest" > release.json
+          jq -e --arg w "$WEB" --arg sum "sha256:$NEW" --arg a "$APK" --arg android "sha256:$ANDROID_SHA" '
+            .tag_name=="v0.3.26" and
+            any(.assets[]; .name==$w and .state=="uploaded" and .digest==$sum) and
+            any(.assets[]; .name==$a and .state=="uploaded" and .digest==$android)' release.json
+          jq -r '.assets[] | [.name,.digest] | @tsv' release.json
+          gh workflow run pages.yml --repo "$GITHUB_REPOSITORY" --ref main
